@@ -1,6 +1,8 @@
 name: Build PS3 PKG a partir do ZIP
 
 # Coloque este arquivo em  .github/workflows/build.yml  e o .zip do projeto na raiz do repositorio.
+# Versao com LOG LIMPO: erros aparecem no topo da pagina da Action (anotacoes),
+# no "Summary" e num passo "Mostrar erros". O log completo vai como artefato.
 on:
   workflow_dispatch:
   push:
@@ -11,6 +13,9 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
 
@@ -33,7 +38,7 @@ jobs:
         run: |
           IMG=""
           for C in ps3dev/ps3dev:latest ghcr.io/ps3dev/ps3dev:latest ps3dev/ps3dev; do
-            if docker pull "$C"; then IMG="$C"; break; fi
+            if docker pull -q "$C" >/dev/null 2>&1; then IMG="$C"; break; fi
           done
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           echo "Imagem: ${IMG:-nenhuma (vai compilar o ps3toolchain)}"
@@ -41,12 +46,18 @@ jobs:
       - name: Compilar com a imagem Docker
         if: env.IMG != ''
         run: |
+          # tudo (stdout+stderr) vai para build.log; so o final aparece aqui
+          set +e
           docker run --rm -v "$PWD/$PROJ":/src -w /src "$IMG" bash -lc '
             export PS3DEV=${PS3DEV:-/usr/local/ps3dev}
             export PSL1GHT=${PSL1GHT:-$PS3DEV}
             export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin
+            echo "PS3DEV=$PS3DEV"; which powerpc64-ps3-elf-gcc sprxlinker fself.py sfo.py pkg.py
             SFO=$(find $PS3DEV -name sfo.xml 2>/dev/null | head -n1)
-            if [ -n "$SFO" ]; then make pkg SFOXML="$SFO"; else make pkg; fi'
+            if [ -n "$SFO" ]; then make pkg SFOXML="$SFO"; else make pkg; fi' > build.log 2>&1
+          RC=$?
+          echo "--- ultimas 25 linhas ---"; tail -n 25 build.log
+          exit $RC
 
       - name: Cache do toolchain (fallback)
         if: env.IMG == ''
@@ -58,18 +69,51 @@ jobs:
       - name: Construir ps3toolchain e compilar (fallback, demora)
         if: env.IMG == ''
         run: |
-          sudo apt-get update
-          sudo apt-get install -y autoconf automake bison flex gcc libelf-dev make texinfo libncurses5-dev patch python3 python-is-python3 subversion wget zlib1g-dev libtool libtool-bin libgmp3-dev bzip2 pkg-config git
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq autoconf automake bison flex gcc libelf-dev make texinfo libncurses5-dev patch python3 python-is-python3 subversion wget zlib1g-dev libtool libtool-bin libgmp3-dev bzip2 pkg-config git
           sudo mkdir -p /usr/local/ps3dev && sudo chown "$USER" /usr/local/ps3dev
           export PS3DEV=/usr/local/ps3dev PSL1GHT=/usr/local/ps3dev
           export PATH=$PATH:$PS3DEV/bin:$PS3DEV/ppu/bin:$PS3DEV/spu/bin
           if [ ! -x "$PS3DEV/ppu/bin/powerpc64-ps3-elf-gcc" ]; then
-            git clone --depth 1 https://github.com/ps3dev/ps3toolchain.git
-            (cd ps3toolchain && ./toolchain.sh)
+            git clone -q --depth 1 https://github.com/ps3dev/ps3toolchain.git
+            (cd ps3toolchain && ./toolchain.sh) > "$GITHUB_WORKSPACE/toolchain.log" 2>&1 \
+              || { echo "toolchain falhou"; tail -n 60 "$GITHUB_WORKSPACE/toolchain.log"; exit 1; }
           fi
           cd "$PROJ"
           SFO=$(find $PS3DEV -name sfo.xml 2>/dev/null | head -n1)
-          if [ -n "$SFO" ]; then make pkg SFOXML="$SFO"; else make pkg; fi
+          set +e
+          if [ -n "$SFO" ]; then make pkg SFOXML="$SFO"; else make pkg; fi > "$GITHUB_WORKSPACE/build.log" 2>&1
+          RC=$?
+          tail -n 25 "$GITHUB_WORKSPACE/build.log"
+          exit $RC
+
+      - name: Mostrar erros
+        if: failure()
+        run: |
+          PAT='error|fatal|undefined reference|No such file|not found|Traceback|\*\*\*|cannot find'
+          for L in toolchain.log build.log; do
+            [ -f "$L" ] || continue
+            echo "================ $L : LINHAS COM ERRO ================"
+            grep -nEi "$PAT" "$L" | head -n 40 || true
+            echo "================ $L : ULTIMAS 60 LINHAS ==============="
+            tail -n 60 "$L"
+            # anotacoes vermelhas no topo da pagina da Action
+            grep -Ei "$PAT" "$L" | head -n 8 | while IFS= read -r line; do
+              echo "::error title=$L::${line:0:300}"
+            done
+            # resumo na aba Summary
+            { echo "### Erros em \`$L\`"; echo '```'; grep -Ei "$PAT" "$L" | head -n 40; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Publicar log completo
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-build
+          path: |
+            build.log
+            toolchain.log
+          if-no-files-found: ignore
 
       - name: Publicar o PKG
         uses: actions/upload-artifact@v4
